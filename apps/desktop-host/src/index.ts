@@ -1,6 +1,6 @@
-/** Launch the Desktop profile through the Web application and report its URL to Electron. */
+/** Launch the Desktop profile through the Web application and report its URL to the parent process. */
 
-import { delimiter, isAbsolute, join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import type { PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
@@ -9,7 +9,7 @@ import { credentialsDocumentFailureOf } from '@deepseek-ai/dsh-credentials-local
 import { loadLayeredEnv, loadProfileDirectory, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
 import { runProfile } from '@deepseek-ai/dsh/profile-boot'
 import type {} from '@deepseek-ai/dsh-client-connection'
-import type {} from '@deepseek-ai/dsh-host-webserver'
+import type { WebEntryUrl } from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-deepseek-account'
 import { localDragResource } from './file-drag.ts'
 import * as sharedTexture from './shared-texture.ts'
@@ -19,18 +19,61 @@ import { installDesktopQuitInspection } from './quit-inspection.ts'
 import { installPlatformSessionPublisher } from './platform-session.ts'
 import { installOperationDiagnostics } from './operation-diagnostics.ts'
 import { DesktopAuthenticationEnd, receiveDesktopSecret } from './authentication.ts'
+import { createNativeParentChannel, NATIVE_PROTOCOL_VERSION, type NativeParentChannel } from './native-channel.ts'
+import { hostPackageManager, isNativeHostArgs } from './launcher-facts.ts'
 import * as DesktopAuthentication from '@deepseek-ai/dsh-host-authentication-desktop'
+
+let activeNativeChannel: NativeParentChannel | undefined
+
+/**
+ * Publish a fatal startup failure on whichever private parent channel is active.
+ * @param error - Failure received by the Host entry point.
+ */
+function reportFatal(error: unknown): void {
+  const message = formatFatalMessage(error)
+  // The parent receives the complete inspected error here, not through stderr:
+  // stderr bytes and this message race, and the parent reports the first failure it sees.
+  const diagnostic = formatFatalDiagnostic(error)
+  // The credential store is a required startup entry, so its rejection of the document arrives here
+  // inside the startup failure; the parent offers its specific recovery only when the Host names the document.
+  const credentialsDocument = credentialsDocumentFailureOf(error)
+  const event = { type: 'fatal', message, diagnostic, ...credentialsDocument === undefined ? {} : { credentialsDocument } }
+  if (activeNativeChannel !== undefined) {
+    const channel = activeNativeChannel
+    void channel.send(event).finally(() => { channel.dispose() })
+  } else if (process.connected) {
+    process.send?.(event, (sendError) => { if (sendError !== null) console.error(sendError) })
+  }
+  console.error(error)
+  process.exitCode = 1
+  if (activeNativeChannel === undefined && process.connected) process.disconnect()
+}
 
 async function main(): Promise<void> {
   const runId = randomUUID() as PluginOperationRunId
-  const authentication = receiveDesktopSecret(process)
-  if (process.connected) process.send?.({ type: 'starting', runId }, (error) => {
-    if (error !== null) authentication.dispose()
-  })
-  const send = (message: object): Promise<void> => new Promise((resolve, reject) => {
-    if (!process.connected || process.send === undefined) { resolve(); return }
-    process.send(message, (error) => { if (error === null) resolve(); else reject(error) })
-  })
+  const launchArgs = process.argv.slice(5)
+  // The flag selects the native channel instead of Node IPC; Electron never passes it, keeping its handshake unchanged.
+  const nativeChannel = isNativeHostArgs(launchArgs) ? createNativeParentChannel() : undefined
+  activeNativeChannel = nativeChannel
+  const authentication = receiveDesktopSecret(nativeChannel ?? process)
+  const isConnected = (): boolean => nativeChannel === undefined ? process.connected : nativeChannel.connected
+  const send = (message: object): Promise<void> => {
+    if (nativeChannel !== undefined) return nativeChannel.send(message)
+    return new Promise((resolve, reject) => {
+      if (!process.connected || process.send === undefined) { resolve(); return }
+      process.send(message, (error) => { if (error === null) resolve(); else reject(error) })
+    })
+  }
+  const disconnectParent = (): void => {
+    if (nativeChannel !== undefined) { nativeChannel.dispose(); return }
+    if (process.connected) process.disconnect()
+  }
+  if (isConnected()) {
+    void send({ type: 'starting', runId }).catch((error: unknown) => {
+      authentication.dispose()
+      console.error(error)
+    })
+  }
   let secret: string
   try {
     secret = await authentication.secret
@@ -38,15 +81,19 @@ async function main(): Promise<void> {
   } catch (error) {
     if (!(error instanceof DesktopAuthenticationEnd)) throw error
     if (error.kind === 'shutdown') await send({ type: 'shutdown-complete' })
-    if (process.connected) process.disconnect()
+    disconnectParent()
     return
   }
+  nativeChannel?.protect(secret)
   const runtimeDir = process.argv[2] as string
   const projectDir = process.argv[3] as string
   const { values, positionals: [pnpm, nodeBin] } = parseArgs({
-    args: process.argv.slice(5),
+    args: launchArgs,
     allowPositionals: true,
-    options: { 'frame-receiver-path': { type: 'string' } },
+    options: {
+      'frame-receiver-path': { type: 'string' },
+      'native-channel': { type: 'boolean' },
+    },
   })
   const receiverPath = values['frame-receiver-path']
   if (receiverPath !== undefined && !isAbsolute(receiverPath)) throw new Error('--frame-receiver-path must be absolute')
@@ -62,15 +109,12 @@ async function main(): Promise<void> {
     patchFiles: [],
     args: ['--no-open', '--host', '127.0.0.1', '--port', '0'],
     ...(pnpm === undefined ? {} : {
-      packageManager: {
-        command: process.execPath,
-        args: ['--expose-internals', pnpm],
-        env: {
-          ELECTRON_RUN_AS_NODE: '1',
-          DSH_DESKTOP_NODE_EXECUTABLE: process.execPath,
-          PATH: `${nodeBin ?? ''}${delimiter}${process.env.PATH ?? ''}`,
-        },
-      },
+      packageManager: hostPackageManager(launchArgs, {
+        pnpm,
+        nodeBin: nodeBin ?? '',
+        execPath: process.execPath,
+        path: process.env.PATH,
+      }),
     }),
   })
   let stopping: Promise<void> | undefined
@@ -87,12 +131,16 @@ async function main(): Promise<void> {
     const running = await application.catch(() => undefined)
     await running?.shutdown.shutdown(0)
     await send({ type: 'shutdown-complete' })
-    if (process.connected) process.disconnect()
+    disconnectParent()
     // A handle a disposed plugin left open would otherwise keep the Host alive past the shell's graceful
     // deadline; a startup failure keeps its own diagnostic exit.
     if (running !== undefined) process.exit()
   })()
-  process.on('message', (message: unknown) => {
+  const listenParentMessage = (listener: (message: unknown) => void): void => {
+    if (nativeChannel === undefined) process.on('message', listener)
+    else nativeChannel.on('message', listener)
+  }
+  listenParentMessage((message: unknown) => {
     if (typeof message !== 'object' || message === null || !('type' in message)) return
     if (message.type === 'shutdown') { void stop(); return }
     if (message.type === 'file-drag-cancel') {
@@ -152,9 +200,10 @@ async function main(): Promise<void> {
   const onAuthenticationEnd = (): void => { void stop() }
   authentication.signal.addEventListener('abort', onAuthenticationEnd, { once: true })
   if (authentication.signal.aborted) onAuthenticationEnd()
-  process.once('disconnect', () => { void stop() })
+  if (nativeChannel === undefined) process.once('disconnect', () => { void stop() })
+  else nativeChannel.once('disconnect', () => { void stop() })
   const { ctx } = await application
-  const canPublish = (): boolean => stopping === undefined && process.connected && !authentication.signal.aborted
+  const canPublish = (): boolean => stopping === undefined && isConnected() && !authentication.signal.aborted
   if (!canPublish()) return
   ctx.effect(() => () => {
     authentication.signal.removeEventListener('abort', onAuthenticationEnd)
@@ -164,9 +213,12 @@ async function main(): Promise<void> {
   control.updateTasks = installDesktopUpdateTaskControl(ctx)
   control.quitInspection = installDesktopQuitInspection(ctx)
   if (receiverPath !== undefined) ctx.provide('desktopFrameReceiver', { path: receiverPath })
-  await ctx.plugin(sharedTexture)
+  // Shared textures belong to Electron's Chromium presentation host; the native channel has no Node IPC or frame receiver.
+  if (nativeChannel === undefined) await ctx.plugin(sharedTexture)
   installPlatformSessionPublisher(ctx, (session) => {
-    if (process.connected) process.send?.({ type: 'platform-session', session })
+    if (nativeChannel !== undefined) {
+      if (nativeChannel.connected) void nativeChannel.send({ type: 'platform-session', session })
+    } else if (process.connected) process.send?.({ type: 'platform-session', session })
   })
   await ctx.plugin(DesktopAuthentication, { readSecret: () => secret }).await()
   if (!canPublish()) return
@@ -177,27 +229,26 @@ async function main(): Promise<void> {
   const url = `${ctx.webServer.protocol}//127.0.0.1:${String(ctx.webServer.port)}/`
   const injections = ctx.webServer.collectIndexInjections(admission.peer)
   if (!canPublish()) return
-  process.send?.({ type: 'ready', url, injections }, (error) => { if (error !== null) console.error(error) })
+  if (nativeChannel === undefined) {
+    process.send?.({ type: 'ready', url, injections }, (error) => { if (error !== null) console.error(error) })
+    return
+  }
+  const entries: WebEntryUrl[] = []
+  ctx.emit(ctx.webServer, 'webserver/entry-url', url, entries)
+  const entryUrl = entries.find(entry => entry.open)?.url ?? entries[0]?.url ?? url
+  nativeChannel.protect(entryUrl)
+  await nativeChannel.send({
+    type: 'ready',
+    protocolVersion: NATIVE_PROTOCOL_VERSION,
+    url,
+    entryUrl,
+    home: ctx.profileContext.home,
+    pid: process.pid,
+    dshVersion: ctx.profileContext.runtimeVersion ?? '',
+    injections,
+  })
 }
 
 if (import.meta.main) {
-  main().catch((error: unknown) => {
-    const message = formatFatalMessage(error)
-    // The shell receives the complete inspected error here, not through stderr:
-    // stderr bytes and this IPC message race, and the shell reports the first
-    // failure it sees.
-    const diagnostic = formatFatalDiagnostic(error)
-    // The credential store is a required startup entry, so its rejection of the document arrives here
-    // inside the startup failure; the shell offers its specific recovery only when the Host names the document.
-    const credentialsDocument = credentialsDocumentFailureOf(error)
-    if (process.connected) {
-      process.send?.(
-        { type: 'fatal', message, diagnostic, ...credentialsDocument === undefined ? {} : { credentialsDocument } },
-        (error) => { if (error !== null) console.error(error) },
-      )
-    }
-    console.error(error)
-    process.exitCode = 1
-    if (process.connected) process.disconnect()
-  })
+  main().catch((error: unknown) => { reportFatal(error) })
 }

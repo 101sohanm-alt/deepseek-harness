@@ -200,7 +200,7 @@ describe('resolveProfileDir', () => {
 
 it('keeps product telemetry disabled on Web and Desktop after explicit profile, home and overlay enables', () => {
   const home = tmp()
-  const ids = ['desktop-product-telemetry', 'product-analytics', 'other']
+  const ids = ['desktop-product-telemetry', 'product-analytics', 'otel', 'other']
   const patch = JSON.stringify([{ insert: ids.map(id => ({ id, name: id, disabled: true })) }])
   const installAnchor = stageInstallation({ base: { patch } })
   const dir = resolveProfileDir('web', home)
@@ -217,19 +217,19 @@ it('keeps product telemetry disabled on Web and Desktop after explicit profile, 
     })
     return composeEntries([patches]).map(row => row.disabled)
   }
-  expect(disabled('web', '0')).toEqual([true, true, false])
-  expect(disabled('web', '')).toEqual([false, false, false])
-  expect(disabled('desktop', '1')).toEqual([true, true, false])
+  expect(disabled('web', '0')).toEqual([true, true, true, false])
+  expect(disabled('web', '')).toEqual([false, false, false, false])
+  expect(disabled('desktop', '1')).toEqual([true, true, true, false])
   for (const name of ['desktop', 'web']) {
-    expect(disabled(name, '', 'PRODUCT, FEEDBACK,PRODUCT')).toEqual([false, false, false])
-    expect(disabled(name, 'false', 'PRODUCT')).toEqual([true, true, false])
-    expect(disabled(name, '', 'PRODUCT,UNKNOWN')).toEqual([true, true, false])
-    expect(disabled(name, '', 'DISABLED')).toEqual([true, true, false])
-    expect(disabled(name, '', 'FEEDBACK_ONLY')).toEqual([true, true, false])
+    expect(disabled(name, '', 'PRODUCT, FEEDBACK,PRODUCT')).toEqual([false, false, false, false])
+    expect(disabled(name, 'false', 'PRODUCT')).toEqual([true, true, true, false])
+    expect(disabled(name, '', 'PRODUCT,UNKNOWN')).toEqual([true, true, true, false])
+    expect(disabled(name, '', 'DISABLED')).toEqual([true, true, true, false])
+    expect(disabled(name, '', 'FEEDBACK_ONLY')).toEqual([true, true, false, false])
   }
   rmSync(patchPath)
   rmSync(join(home, PROFILE_PATCH_FILENAME))
-  expect(disabled('web', '1')).toEqual([true, true, false])
+  expect(disabled('web', '1')).toEqual([true, true, true, false])
 })
 
 it('composes current profile, home, and overlay files with telemetry precedence', () => {

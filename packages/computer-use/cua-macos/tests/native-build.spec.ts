@@ -23,6 +23,7 @@ async function fixture(diagnostics = true) {
   await mkdir(join(packageRoot, 'native'), { recursive: true })
   const controller = new AbortController()
   let output: Buffer = Buffer.from('signed application executable')
+  let stdoutText = 'build output'
   let outcome: SubprocessOutcome = { exitCode: 0, signal: null }
   let beforeExit = async () => {}
   const terminate = vi.fn()
@@ -30,12 +31,12 @@ async function fixture(diagnostics = true) {
   const spawn = vi.fn((request: SubprocessSpawnSpec): SubprocessHandle => ({
     stdin: undefined, stdout: undefined, stderr: undefined, control: undefined,
     collected: diagnostics ? {
-      stdout: { readFrom: () => ({ text: 'build output', nextOffset: 12, lossy: false }) },
+      stdout: { readFrom: () => ({ text: stdoutText, nextOffset: stdoutText.length, lossy: false }) },
       stderr: { readFrom: () => ({ text: 'compiler diagnostic', nextOffset: 19, lossy: false }) },
     } : {},
     done: (async () => {
       await beforeExit()
-      if (outcome.exitCode === 0 && !request.signal?.aborted) {
+      if (outcome.exitCode === 0 && !request.signal?.aborted && request.argv.includes('--output-directory')) {
         await publish(request.argv[request.argv.indexOf('--output-directory') + 1]!, output, 'dev')
       }
       return outcome
@@ -45,6 +46,7 @@ async function fixture(diagnostics = true) {
   const directory = join(packageRoot, 'native/.build/prepared/arm64')
   return { root, spec, directory, spawn, output, controller, terminate, waitForExit,
     setOutput: (value: Buffer) => { output = value },
+    setStdout: (value: string) => { stdoutText = value },
     setOutcome: (value: SubprocessOutcome) => { outcome = value },
     beforeExit: (callback: () => Promise<void>) => { beforeExit = callback },
   }
@@ -90,6 +92,27 @@ it('checks source builds on activation and maps Intel architecture to the compil
   expect(f.spawn.mock.calls[0]![0].argv).toContain('x86_64')
   expect(f.spawn.mock.calls[0]![0].argv.slice(-2)).toEqual(['--identity', '-'])
   expect(path).toContain(join('native', '.build', 'prepared', 'x64'))
+})
+
+it('refuses a source build whose Swift tools version is newer than the installed compiler without spawning the packager', async () => {
+  const f = await fixture()
+  await writeFile(join(f.root, 'package.json'), '{"name":"@deepseek-ai/dsh-root"}')
+  await writeFile(join(f.spec.packageRoot, 'native/Package.swift'), '// swift-tools-version: 6.0\nimport PackageDescription\n')
+  f.setStdout('Swift version 5.7.1 (swift-5.7.1-RELEASE)\nTarget: x86_64-apple-macosx12.0\n')
+  await expect(prepareNativeExecutable(f.spec)).rejects.toThrow('requires Swift tools version 6.0, but the installed Swift is 5.7.1')
+  expect(f.spawn).toHaveBeenCalledTimes(1)
+  expect(f.spawn.mock.calls[0]![0].argv).toEqual(['/usr/bin/xcrun', 'swift', '--version'])
+})
+
+it('builds a source package when the installed Swift satisfies the declared tools version', async () => {
+  const f = await fixture()
+  await writeFile(join(f.root, 'package.json'), '{"name":"@deepseek-ai/dsh-root"}')
+  await writeFile(join(f.spec.packageRoot, 'native/Package.swift'), '// swift-tools-version: 6.0\nimport PackageDescription\n')
+  f.setStdout('Swift version 6.0.3 (swift-6.0.3-RELEASE)\nTarget: arm64-apple-macosx12.0\n')
+  const path = await prepareNativeExecutable(f.spec)
+  expect(path).toContain(join('DSH Computer Use Dev.app', 'Contents', 'MacOS'))
+  expect(f.spawn).toHaveBeenCalledTimes(2)
+  expect(f.spawn.mock.calls[1]![0].argv.some(arg => arg.endsWith('build_app.py'))).toBe(true)
 })
 
 it('uses a configured certificate in the specified keychain', async () => {

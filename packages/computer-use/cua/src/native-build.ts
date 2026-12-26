@@ -14,6 +14,8 @@ interface NativeCompilerBuild {
   argv: string[]
   /** Compiler lock target; shared across outputs that write the same intermediate build files. */
   lockPath: string
+  /** Optional host preflight run under the build lock before the compiler spawns. */
+  precheck?: (signal: AbortSignal) => Promise<void>
 }
 
 /**
@@ -46,6 +48,7 @@ export async function buildNativeExecutable(
   await mkdir(dirname(spec.lockPath), { recursive: true })
   const signal = AbortSignal.any([spec.signal, AbortSignal.timeout(spec.timeoutMs)])
   return withFileLock(spec.lockPath, async () => {
+    await spec.precheck?.(signal)
     await compileNative(spec, signal)
     return spec.resolveExecutable()
   }, { waitMs: spec.timeoutMs, signal })

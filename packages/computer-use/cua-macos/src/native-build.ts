@@ -67,6 +67,49 @@ export async function isSourcePackage(packageRoot: string): Promise<boolean> {
   return sourceNativePackage(packageRoot, 'packages/computer-use/cua-macos')
 }
 
+/** Parse the `swift-tools-version` header a source package's Package.swift declares. */
+async function requiredSwiftToolsVersion(nativeRoot: string): Promise<{ major: number; minor: number } | undefined> {
+  let header: string
+  try { header = await readFile(join(nativeRoot, 'Package.swift'), 'utf8') }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+  const match = /^\/\/\s*swift-tools-version:\s*(\d+)(?:\.(\d+))?/mu.exec(header)
+  return match === null ? undefined : { major: Number(match[1]), minor: Number(match[2] ?? 0) }
+}
+
+/** Read the installed Swift compiler version through the managed subprocess provider, if available. */
+async function installedSwiftVersion(spec: NativeBuildSpec & { signal: AbortSignal }): Promise<{ major: number; minor: number; text: string } | undefined> {
+  const handle = spec.subprocess.spawn({
+    argv: ['/usr/bin/xcrun', 'swift', '--version'],
+    cwd: spec.packageRoot, signal: spec.signal, graceMs: spec.graceMs,
+    stdio: { stdin: 'ignore', stdout: { maxBytes: 4096 }, stderr: { maxBytes: 4096 } },
+  })
+  let outcome
+  try { outcome = await handle.done } finally {
+    try { handle.terminate() } finally { await handle.waitForExit() }
+  }
+  if (outcome.exitCode !== 0 || outcome.signal !== null) return undefined
+  const match = /Swift version\s+(\d+)\.(\d+)(?:\.(\d+))?/u.exec(handle.collected.stdout?.readFrom(0).text ?? '')
+  return match === null ? undefined : { major: Number(match[1]), minor: Number(match[2]), text: `${match[1]}.${match[2]}.${match[3] ?? '0'}` }
+}
+
+/**
+ * Refuse a source build whose Package.swift needs a newer Swift toolchain than the host has.
+ * The compiler itself fails the same way after locating and parsing the package; this check
+ * skips the packaging script and SwiftPM startup so an unavailable toolchain costs one
+ * version probe instead of a full failed build.
+ */
+async function assertSwiftToolchain(spec: NativeBuildSpec, signal: AbortSignal): Promise<void> {
+  const required = await requiredSwiftToolsVersion(join(spec.packageRoot, 'native'))
+  if (required === undefined) return
+  const installed = await installedSwiftVersion({ ...spec, signal })
+  if (installed === undefined) return
+  if (installed.major > required.major || (installed.major === required.major && installed.minor >= required.minor)) return
+  throw new Error(`Computer Use native preparation requires Swift tools version ${required.major}.${required.minor}, but the installed Swift is ${installed.text}; install a newer Xcode or Command Line Tools, or supply helperPath for a prebuilt application`)
+}
+
 /**
  * Build and sign an immutable development helper application with the selected Apple developer tools.
  * The development variant has its own bundle identifier and the signature selected by `spec.sourceSigning`.
@@ -84,6 +127,7 @@ export async function buildNativeExecutable(spec: NativeBuildSpec): Promise<stri
   return compileExecutable({
     ...spec,
     lockPath: join(nativeRoot, '.build', 'application-build'),
+    precheck: async (signal) => { await assertSwiftToolchain(spec, signal) },
     argv: ['/usr/bin/xcrun', 'python3', join(nativeRoot, 'build_app.py'),
       '--scratch-path', join(nativeRoot, '.build', `runtime-${spec.architecture}`),
       '--output-directory', directory, '--arch', spec.architecture === 'x64' ? 'x86_64' : 'arm64', '--variant', 'dev', ...signingArgs],

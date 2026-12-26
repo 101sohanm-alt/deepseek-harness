@@ -10,9 +10,12 @@ interface AuthenticationChannel {
 
 /** Normal parent termination before or after private credential delivery. */
 export class DesktopAuthenticationEnd extends Error {
-  constructor(readonly kind: 'shutdown' | 'disconnected') {
+  readonly kind: 'shutdown' | 'disconnected'
+
+  constructor(kind: 'shutdown' | 'disconnected') {
     super(kind === 'shutdown' ? 'Desktop authentication cancelled by shutdown' : 'Desktop authentication channel disconnected')
     this.name = 'DesktopAuthenticationEnd'
+    this.kind = kind
   }
 }
 

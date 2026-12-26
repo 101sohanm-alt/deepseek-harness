@@ -116,5 +116,14 @@ export function readProfilePatches(
       if (id === 'desktop-product-telemetry' || id === 'product-analytics') patches.push({ id, disabled: true })
     }
   }
+  // The shared OTel transport row is mounted by base for every profile, but its SDK dependency
+  // graph is only needed when a telemetry channel can export. With both channels off the row
+  // stays inert; disabling it keeps the SDK out of the boot import graph. Optional readers of
+  // `ctx.get('otel')` (session-log environment snapshots) already treat the service as absent.
+  if (!selection.feedback && !selection.product) {
+    for (const { id } of entries) {
+      if (id === 'otel') patches.push({ id, disabled: true })
+    }
+  }
   return patches
 }
